@@ -29,7 +29,7 @@ class GmailClient:
         self._build_gmail_api()
 
     def _build_calendar(self):
-        """Build Google Calendar service using API key or skip if not configured."""
+        """Build Google Calendar service using service account."""
         try:
             from google.oauth2 import service_account
             import json
@@ -39,7 +39,7 @@ class GmailClient:
                 creds = service_account.Credentials.from_service_account_info(
                     sa_info,
                     scopes=["https://www.googleapis.com/auth/calendar"],
-                ).with_subject(self.assistant_email)
+                )
                 self._calendar = build("calendar", "v3", credentials=creds)
         except Exception as e:
             logger.warning(f"Calendar not configured: {e}")
