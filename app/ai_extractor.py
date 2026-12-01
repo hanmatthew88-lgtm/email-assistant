@@ -1,6 +1,5 @@
 """
 Claude API integration — extracts scheduling intent and details from emails.
-Replaces the naive keyword matching in main.py with accurate NLU.
 """
 
 import os
@@ -24,55 +23,88 @@ EXTRACTION_PROMPT = """Extract scheduling details from this email.
 
 Today's date: {today}
 
+{preferences}
+
 Email subject: {subject}
 Email body: {body}
 
 Return a JSON object with these fields:
 {{
-  "intent": "schedule" | "reschedule" | "cancel" | "none",
+  "intent": "schedule" | "reschedule" | "cancel" | "update_preferences" | "none",
   "duration_minutes": number or null,
   "preferred_dates": ["YYYY-MM-DD"] or [],
   "preferred_times": ["HH:MM"] or [],
   "timezone": "America/New_York" or null,
   "meeting_title": "string or null",
   "urgency": "asap" | "this_week" | "next_week" | "flexible",
-  "notes": "any other relevant context or null"
+  "notes": "any other relevant context or null",
+  "preferences": {{
+    "work_start": "HH:MM or null",
+    "work_end": "HH:MM or null",
+    "timezone": "IANA timezone or null",
+    "no_days": ["Monday", "Friday"] or null,
+    "min_notice_hours": number or null,
+    "preferred_times": ["morning", "afternoon"] or null,
+    "default_duration": number or null,
+    "notes": "any other preference or null"
+  }}
 }}
 
+Use intent "update_preferences" when the email is telling the assistant about the user's
+scheduling preferences rather than requesting a specific meeting.
 Examples:
-- "Can we jump on a quick 15 min call tomorrow?" → duration_minutes: 15, urgency: asap
-- "Let's find time next week for a 1 hour strategy session" → duration_minutes: 60, urgency: next_week
-- "Anytime Thursday or Friday works for me" → preferred_dates based on those days
-- "Morning works best, around 9 or 10am EST" → preferred_times: ["09:00", "10:00"], timezone: "America/New_York"
+- "Please don't schedule me before 10am" → update_preferences
+- "I don't take meetings on Fridays" → update_preferences
+- "My timezone is Pacific time" → update_preferences
+- "Can we meet next week?" → schedule
+
+For scheduling intents, the "preferences" field can be null.
+For update_preferences, extract whatever preferences are mentioned.
 
 Return only valid JSON, no explanation."""
 
 
-async def extract_scheduling_intent(parsed_email: dict) -> dict:
+PREFERENCES_CONFIRMATION_PROMPT = """Write a short, friendly email reply confirming that
+scheduling preferences have been saved.
+
+Preferences saved:
+{preferences_summary}
+
+The reply should:
+- Be 2-3 sentences max
+- Sound natural and confirm what was saved
+- Let them know future meetings will follow these rules
+- Sign off as "Scheduling Assistant"
+
+Return only the HTML body of the email (use <p> tags)."""
+
+
+async def extract_scheduling_intent(parsed_email: dict, user_prefs: dict = None) -> dict:
     """
     Use Claude to extract structured scheduling information from a parsed email.
-
-    Returns a dict with intent, duration, preferred times, etc.
-    Falls back to defaults if extraction fails.
+    Optionally inject user preferences into the prompt.
     """
+    from app.preferences_store import format_preferences_for_prompt
+
     today = datetime.now(timezone.utc).strftime("%A, %B %d, %Y")
+    prefs_text = format_preferences_for_prompt(user_prefs or {})
 
     prompt = EXTRACTION_PROMPT.format(
         today=today,
+        preferences=prefs_text,
         subject=parsed_email.get("subject", ""),
-        body=parsed_email.get("body", "")[:2000],  # cap at 2000 chars to save tokens
+        body=parsed_email.get("body", "")[:2000],
     )
 
     try:
         message = client.messages.create(
-            model="claude-haiku-4-5",  # fast + cheap for extraction tasks
+            model="claude-haiku-4-5",
             max_tokens=512,
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": prompt}],
         )
 
         raw = message.content[0].text.strip()
-        # Strip markdown code fences if Claude wraps it
         if raw.startswith("```"):
             raw = raw.split("```")[1]
             if raw.startswith("json"):
@@ -98,9 +130,6 @@ async def draft_confirmation_email(
     timezone: str,
     original_email: dict,
 ) -> str:
-    """
-    Use Claude to write a natural, friendly confirmation reply.
-    """
     prompt = f"""Write a short, friendly email reply confirming a meeting was scheduled.
 
 Meeting: {meeting_title}
@@ -126,7 +155,6 @@ Return only the HTML body of the email (use <p> tags)."""
         return message.content[0].text.strip()
     except Exception as e:
         logger.error(f"Failed to draft confirmation email: {e}")
-        # Fallback to template
         return (
             f"<p>Hi,</p>"
             f"<p>I've scheduled <strong>{meeting_title}</strong> for <strong>{start_time} ({timezone})</strong>. "
@@ -135,10 +163,23 @@ Return only the HTML body of the email (use <p> tags)."""
         )
 
 
+async def draft_preferences_confirmation(prefs: dict) -> str:
+    """Write a confirmation email for saved preferences."""
+    summary = "\n".join(f"- {k}: {v}" for k, v in prefs.items() if v is not None)
+    prompt = PREFERENCES_CONFIRMATION_PROMPT.format(preferences_summary=summary)
+    try:
+        message = client.messages.create(
+            model="claude-haiku-4-5",
+            max_tokens=256,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return message.content[0].text.strip()
+    except Exception as e:
+        logger.error(f"Failed to draft preferences confirmation: {e}")
+        return "<p>Hi,</p><p>Your scheduling preferences have been saved. Future meetings will follow your rules.</p><p>Thanks,<br>Scheduling Assistant</p>"
+
+
 async def suggest_meeting_title(email_subject: str, email_body: str) -> str:
-    """
-    Infer a clean meeting title from the email context.
-    """
     prompt = f"""Given this email, suggest a short, professional meeting title (5 words max).
 
 Subject: {email_subject}
@@ -158,7 +199,6 @@ Return only the meeting title, nothing else."""
 
 
 def _default_extraction() -> dict:
-    """Safe fallback if Claude extraction fails."""
     return {
         "intent": "schedule",
         "duration_minutes": 30,
@@ -168,4 +208,5 @@ def _default_extraction() -> dict:
         "meeting_title": None,
         "urgency": "flexible",
         "notes": None,
+        "preferences": None,
     }
