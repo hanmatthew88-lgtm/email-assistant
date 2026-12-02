@@ -17,7 +17,25 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/gmail")
 
 _client: GmailClient = None
-_last_history_ids: dict = {}
+
+HISTORY_IDS_FILE = "/opt/render/project/src/data/history_ids.json"
+
+
+def _load_history_ids() -> dict:
+    os.makedirs(os.path.dirname(HISTORY_IDS_FILE), exist_ok=True)
+    if not os.path.exists(HISTORY_IDS_FILE):
+        return {}
+    try:
+        with open(HISTORY_IDS_FILE, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_history_ids(data: dict):
+    os.makedirs(os.path.dirname(HISTORY_IDS_FILE), exist_ok=True)
+    with open(HISTORY_IDS_FILE, "w") as f:
+        json.dump(data, f, indent=2)
 
 
 def get_client() -> GmailClient:
@@ -29,7 +47,6 @@ def get_client() -> GmailClient:
 
 @router.post("/webhook")
 async def gmail_webhook(request: Request):
-    global _last_history_ids
     body = await request.json()
     pubsub_message = body.get("message", {})
     data_b64 = pubsub_message.get("data", "")
@@ -43,9 +60,13 @@ async def gmail_webhook(request: Request):
     if email_address and email_address.lower() != client.assistant_email.lower():
         logger.info(f"Ignoring notification for {email_address} (not assistant account)")
         return {"status": "ignored"}
-    prev_id = _last_history_ids.get(email_address)
+
+    history_ids = _load_history_ids()
+    prev_id = history_ids.get(email_address)
     start_id = prev_id if prev_id and int(prev_id) < int(history_id) else str(int(history_id) - 1)
-    _last_history_ids[email_address] = history_id
+    history_ids[email_address] = history_id
+    _save_history_ids(history_ids)
+
     try:
         await process_new_messages(client, start_id)
     except Exception as e:
