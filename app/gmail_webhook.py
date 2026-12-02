@@ -123,4 +123,11 @@ async def setup_watch():
     client = get_client()
     result = client.setup_watch(topic)
     logger.info(f"Gmail watch set up: {result}")
+    # Save the historyId from watch setup so the first email isn't missed
+    history_id = str(result.get("historyId", ""))
+    if history_id:
+        history_ids = _load_history_ids()
+        history_ids[client.assistant_email.lower()] = history_id
+        _save_history_ids(history_ids)
+        logger.info(f"Saved starting historyId: {history_id}")
     return result
