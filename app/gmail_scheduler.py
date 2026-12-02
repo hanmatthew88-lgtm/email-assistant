@@ -111,10 +111,18 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
     )
     logger.info(f"Event created: {created.get('id')} — {meeting_title}")
 
-    # Send confirmation reply
+    # Format times in user's timezone
     tz = extracted.get("timezone") or user_prefs.get("timezone") or "UTC"
-    formatted_start = start_dt.strftime("%A, %B %-d at %-I:%M %p") + f" ({tz})"
-    formatted_end = end_dt.strftime("%-I:%M %p")
+    try:
+        import zoneinfo
+        user_tz = zoneinfo.ZoneInfo(tz)
+        local_start = start_dt.astimezone(user_tz)
+        local_end = end_dt.astimezone(user_tz)
+    except Exception:
+        local_start = start_dt
+        local_end = end_dt
+    formatted_start = local_start.strftime("%A, %B %-d at %-I:%M %p") + f" ({tz})"
+    formatted_end = local_end.strftime("%-I:%M %p")
 
     reply_html = await draft_confirmation_email(
         meeting_title=meeting_title,
