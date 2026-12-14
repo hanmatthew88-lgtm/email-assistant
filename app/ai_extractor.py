@@ -30,7 +30,7 @@ Email body: {body}
 
 Return a JSON object with these fields:
 {{
-  "intent": "schedule" | "reschedule" | "cancel" | "update_preferences" | "none",
+  "intent": "schedule" | "reschedule" | "cancel" | "update_preferences" | "view_preferences" | "none",
   "duration_minutes": number or null,
   "preferred_dates": ["YYYY-MM-DD"] or [],
   "preferred_times": ["HH:MM"] or [],
@@ -52,10 +52,15 @@ Return a JSON object with these fields:
 
 Use intent "update_preferences" when the email is telling the assistant about the user's
 scheduling preferences rather than requesting a specific meeting.
+Use intent "view_preferences" when the user asks to see, check, or change their saved
+preferences without stating the new values (e.g. "show my preferences", "what are my settings?").
+
 Examples:
 - "Please don't schedule me before 10am" → update_preferences
 - "I don't take meetings on Fridays" → update_preferences
 - "My timezone is Pacific time" → update_preferences
+- "Show my preferences" → view_preferences
+- "Can I edit my scheduling settings?" → view_preferences
 - "Can we meet next week?" → schedule
 
 For scheduling intents, the "preferences" field can be null.

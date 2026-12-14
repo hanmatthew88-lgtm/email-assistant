@@ -19,6 +19,7 @@ from app.email_parser import parse_email_notification
 from app.scheduler import handle_scheduling_request
 from app.ai_extractor import extract_scheduling_intent
 from app.gmail_webhook import router as gmail_router
+from app.preferences_routes import router as preferences_router
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)

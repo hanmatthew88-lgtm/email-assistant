@@ -1,0 +1,237 @@
+"""
+Preferences UI — simple web page for users to view and update their scheduling preferences.
+"""
+
+import logging
+from fastapi import APIRouter, Request, Form
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from app.preferences_store import get_preferences, update_preferences
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+@router.get("/preferences", response_class=HTMLResponse)
+async def preferences_page(email: str = ""):
+    prefs = get_preferences(email) if email else {}
+    email_val = email or ""
+    work_start = prefs.get("work_start", "09:00")
+    work_end = prefs.get("work_end", "17:00")
+    timezone = prefs.get("timezone", "")
+    no_days = prefs.get("no_days", [])
+    min_notice = prefs.get("min_notice_hours", "")
+    default_duration = prefs.get("default_duration", "")
+    notes = prefs.get("notes", "")
+
+    days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    day_checkboxes = ""
+    for day in days:
+        checked = "checked" if day in no_days else ""
+        day_checkboxes += f"""
+        <label class="day-label">
+            <input type="checkbox" name="no_days" value="{day}" {checked}> {day}
+        </label>"""
+
+    saved_banner = ""
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Scheduling Preferences</title>
+    <style>
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            background: #f5f5f7;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+        }}
+        .card {{
+            background: white;
+            border-radius: 16px;
+            padding: 40px;
+            max-width: 520px;
+            width: 100%;
+            box-shadow: 0 4px 24px rgba(0,0,0,0.08);
+        }}
+        h1 {{
+            font-size: 22px;
+            font-weight: 600;
+            color: #1a1a1a;
+            margin-bottom: 6px;
+        }}
+        .subtitle {{
+            color: #666;
+            font-size: 14px;
+            margin-bottom: 32px;
+        }}
+        .field {{
+            margin-bottom: 24px;
+        }}
+        label {{
+            display: block;
+            font-size: 13px;
+            font-weight: 500;
+            color: #444;
+            margin-bottom: 8px;
+        }}
+        input[type="text"], input[type="email"], input[type="time"],
+        input[type="number"], select, textarea {{
+            width: 100%;
+            padding: 10px 14px;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            font-size: 14px;
+            color: #1a1a1a;
+            background: #fafafa;
+            outline: none;
+            transition: border 0.2s;
+        }}
+        input:focus, select:focus, textarea:focus {{
+            border-color: #0071e3;
+            background: white;
+        }}
+        .time-row {{
+            display: flex;
+            gap: 12px;
+        }}
+        .time-row .field {{ flex: 1; margin-bottom: 0; }}
+        .days-grid {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }}
+        .day-label {{
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 13px;
+            font-weight: 400;
+            color: #333;
+            cursor: pointer;
+            padding: 6px 12px;
+            border: 1px solid #ddd;
+            border-radius: 20px;
+            transition: all 0.15s;
+        }}
+        .day-label:hover {{ border-color: #0071e3; color: #0071e3; }}
+        .day-label input {{ display: none; }}
+        button[type="submit"] {{
+            width: 100%;
+            padding: 12px;
+            background: #0071e3;
+            color: white;
+            border: none;
+            border-radius: 8px;
+            font-size: 15px;
+            font-weight: 500;
+            cursor: pointer;
+            margin-top: 8px;
+            transition: background 0.2s;
+        }}
+        button[type="submit"]:hover {{ background: #0062c4; }}
+        .banner {{
+            background: #e8f5e9;
+            color: #2e7d32;
+            padding: 12px 16px;
+            border-radius: 8px;
+            font-size: 14px;
+            margin-bottom: 24px;
+        }}
+        .email-note {{
+            font-size: 12px;
+            color: #999;
+            margin-top: 4px;
+        }}
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>Scheduling Preferences</h1>
+        <p class="subtitle">Your AI assistant will follow these rules when scheduling meetings.</p>
+        {saved_banner}
+        <form method="POST" action="/preferences">
+            <div class="field">
+                <label>Your Email</label>
+                <input type="email" name="email" value="{email_val}" placeholder="you@gmail.com" required>
+                <p class="email-note">Used to identify your preferences.</p>
+            </div>
+            <div class="field">
+                <label>Working Hours</label>
+                <div class="time-row">
+                    <div class="field">
+                        <label>From</label>
+                        <input type="time" name="work_start" value="{work_start}">
+                    </div>
+                    <div class="field">
+                        <label>To</label>
+                        <input type="time" name="work_end" value="{work_end}">
+                    </div>
+                </div>
+            </div>
+            <div class="field">
+                <label>Timezone</label>
+                <input type="text" name="timezone" value="{timezone}" placeholder="e.g. America/New_York">
+            </div>
+            <div class="field">
+                <label>Block these days</label>
+                <div class="days-grid">
+                    {day_checkboxes}
+                </div>
+            </div>
+            <div class="field">
+                <label>Minimum notice (hours)</label>
+                <input type="number" name="min_notice_hours" value="{min_notice}" placeholder="e.g. 24" min="0">
+            </div>
+            <div class="field">
+                <label>Default meeting length (minutes)</label>
+                <input type="number" name="default_duration" value="{default_duration}" placeholder="e.g. 30" min="15">
+            </div>
+            <div class="field">
+                <label>Other notes</label>
+                <textarea name="notes" rows="2" placeholder="Anything else...">{notes}</textarea>
+            </div>
+            <button type="submit">Save Preferences</button>
+        </form>
+    </div>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
+@router.post("/preferences", response_class=HTMLResponse)
+async def save_preferences(
+    request: Request,
+    email: str = Form(""),
+    work_start: str = Form("09:00"),
+    work_end: str = Form("17:00"),
+    timezone: str = Form(""),
+    min_notice_hours: str = Form(""),
+    default_duration: str = Form(""),
+    notes: str = Form(""),
+):
+    form_data = await request.form()
+    no_days = list(form_data.getlist("no_days"))
+
+    new_prefs = {
+        "work_start": work_start or None,
+        "work_end": work_end or None,
+        "timezone": timezone or None,
+        "no_days": no_days if no_days else None,
+        "min_notice_hours": int(min_notice_hours) if min_notice_hours else None,
+        "default_duration": int(default_duration) if default_duration else None,
+        "notes": notes or None,
+    }
+
+    if email:
+        update_preferences(email.lower(), new_prefs)
+        logger.info(f"Preferences updated via UI for {email}")
+
+    return RedirectResponse(url=f"/preferences?email={email}&saved=1", status_code=303)

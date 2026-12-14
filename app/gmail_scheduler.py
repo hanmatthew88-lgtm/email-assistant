@@ -2,6 +2,7 @@
 Gmail-specific scheduling handler.
 """
 
+import os
 import logging
 from datetime import datetime, timezone, timedelta
 
@@ -37,6 +38,23 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         else:
             reply_html = "<p>Hi,</p><p>I didn't catch any specific preferences — could you be more specific? For example: \"Don't schedule me before 10am\" or \"No meetings on Fridays\".</p><p>Thanks,<br>Scheduling Assistant</p>"
 
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(
+            None,
+            lambda: client.send_reply(parsed["thread_id"], parsed["from"], parsed["subject"], reply_html)
+        )
+        return
+
+    # Handle "show my preferences" — reply with a link to the preferences page
+    if intent == "view_preferences":
+        base_url = os.environ.get("WEBHOOK_PUBLIC_URL", "https://assistant-ri2a.onrender.com")
+        link = f"{base_url}/preferences?email={sender}"
+        reply_html = (
+            "<p>Hi,</p>"
+            "<p>You can view and update your scheduling preferences here:</p>"
+            f"<p><a href='{link}'>{link}</a></p>"
+            "<p>Thanks,<br>Scheduling Assistant</p>"
+        )
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(
             None,
