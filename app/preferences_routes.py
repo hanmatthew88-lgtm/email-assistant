@@ -3,6 +3,8 @@ Preferences UI — simple web page for users to view and update their scheduling
 """
 
 import logging
+from html import escape
+
 from fastapi import APIRouter, Request, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
 
@@ -14,16 +16,16 @@ router = APIRouter()
 
 
 @router.get("/preferences", response_class=HTMLResponse)
-async def preferences_page(email: str = ""):
+async def preferences_page(email: str = "", saved: str = ""):
     prefs = get_preferences(email) if email else {}
-    email_val = email or ""
-    work_start = prefs.get("work_start", "09:00")
-    work_end = prefs.get("work_end", "17:00")
-    timezone = prefs.get("timezone", "")
-    no_days = prefs.get("no_days", [])
-    min_notice = prefs.get("min_notice_hours", "")
-    default_duration = prefs.get("default_duration", "")
-    notes = prefs.get("notes", "")
+    email_val = escape(email or "", quote=True)
+    work_start = escape(str(prefs.get("work_start", "09:00")), quote=True)
+    work_end = escape(str(prefs.get("work_end", "17:00")), quote=True)
+    timezone = escape(str(prefs.get("timezone", "") or ""), quote=True)
+    no_days = prefs.get("no_days", []) or []
+    min_notice = escape(str(prefs.get("min_notice_hours", "") or ""), quote=True)
+    default_duration = escape(str(prefs.get("default_duration", "") or ""), quote=True)
+    notes = escape(str(prefs.get("notes", "") or ""))
 
     days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     day_checkboxes = ""
@@ -34,7 +36,7 @@ async def preferences_page(email: str = ""):
             <input type="checkbox" name="no_days" value="{day}" {checked}> {day}
         </label>"""
 
-    saved_banner = ""
+    saved_banner = '<div class="banner">Preferences saved.</div>' if saved else ""
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -122,6 +124,11 @@ async def preferences_page(email: str = ""):
             transition: all 0.15s;
         }}
         .day-label:hover {{ border-color: #0071e3; color: #0071e3; }}
+        .day-label:has(input:checked) {{
+            background: #0071e3;
+            border-color: #0071e3;
+            color: white;
+        }}
         .day-label input {{ display: none; }}
         button[type="submit"] {{
             width: 100%;
@@ -224,9 +231,9 @@ async def save_preferences(
         "work_start": work_start or None,
         "work_end": work_end or None,
         "timezone": timezone or None,
-        "no_days": no_days if no_days else None,
-        "min_notice_hours": int(min_notice_hours) if min_notice_hours else None,
-        "default_duration": int(default_duration) if default_duration else None,
+        "no_days": no_days,
+        "min_notice_hours": int(min_notice_hours) if min_notice_hours.strip().isdigit() else None,
+        "default_duration": int(default_duration) if default_duration.strip().isdigit() else None,
         "notes": notes or None,
     }
 
@@ -234,4 +241,17 @@ async def save_preferences(
         update_preferences(email.lower(), new_prefs)
         logger.info(f"Preferences updated via UI for {email}")
 
-    return RedirectResponse(url=f"/preferences?email={email}&saved=1", status_code=303)
+    from urllib.parse import quote
+    return RedirectResponse(url=f"/preferences?email={quote(email)}&saved=1", status_code=303)
+
+
+@router.get("/privacy", response_class=HTMLResponse)
+async def privacy_policy():
+    return HTMLResponse("""<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Privacy Policy</title></head>
+<body style="font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 16px;">
+<h1>Privacy Policy</h1>
+<p>This scheduling assistant only reads emails that it is sent or CC'd on. It does not access any other email in a user's inbox.</p>
+<p>It uses calendar availability only to schedule meetings and stores scheduling preferences, such as working hours and blocked days, solely to apply them to future scheduling.</p>
+<p>We do not sell or share this data with third parties.</p>
+</body></html>""")
