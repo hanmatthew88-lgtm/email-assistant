@@ -45,13 +45,14 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         )
         return
 
-    # Handle "show my preferences" — reply with a link to the preferences page
+    # Handle "show my preferences" — reply with a secure, expiring link
     if intent == "view_preferences":
+        from app.preferences_auth import make_token
         base_url = os.environ.get("WEBHOOK_PUBLIC_URL", "https://assistant-ri2a.onrender.com")
-        link = f"{base_url}/preferences?email={sender}"
+        link = f"{base_url}/preferences?token={make_token(sender)}"
         reply_html = (
             "<p>Hi,</p>"
-            "<p>You can view and update your scheduling preferences here:</p>"
+            "<p>You can view and update your scheduling preferences here (link valid for 24 hours):</p>"
             f"<p><a href='{link}'>{link}</a></p>"
             "<p>Thanks,<br>Scheduling Assistant</p>"
         )

@@ -1,24 +1,40 @@
 """
-Preferences UI — simple web page for users to view and update their scheduling preferences.
+Preferences UI — secured with signed, expiring links.
+Users get a link by emailing the assistant "show my preferences".
 """
 
 import logging
 from html import escape
+from urllib.parse import quote
 
 from fastapi import APIRouter, Request, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.preferences_store import get_preferences, update_preferences
+from app.preferences_auth import verify_token
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+EXPIRED_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Link expired</title></head>
+<body style="font-family:-apple-system,sans-serif;max-width:480px;margin:80px auto;padding:0 16px;text-align:center;">
+<h1 style="font-size:22px;">This link is invalid or has expired</h1>
+<p style="color:#666;">Email your scheduling assistant "show my preferences" to get a new link.</p>
+</body></html>"""
+
 
 @router.get("/preferences", response_class=HTMLResponse)
-async def preferences_page(email: str = "", saved: str = ""):
-    prefs = get_preferences(email) if email else {}
-    email_val = escape(email or "", quote=True)
+async def preferences_page(token: str = "", saved: str = ""):
+    email = verify_token(token) if token else None
+    if not email:
+        return HTMLResponse(EXPIRED_PAGE, status_code=403)
+
+    prefs = get_preferences(email)
+    email_val = escape(email, quote=True)
+    token_val = escape(token, quote=True)
     work_start = escape(str(prefs.get("work_start", "09:00")), quote=True)
     work_end = escape(str(prefs.get("work_end", "17:00")), quote=True)
     timezone = escape(str(prefs.get("timezone", "") or ""), quote=True)
@@ -96,6 +112,10 @@ async def preferences_page(email: str = "", saved: str = ""):
             outline: none;
             transition: border 0.2s;
         }}
+        input[readonly] {{
+            background: #f0f0f0;
+            color: #666;
+        }}
         input:focus, select:focus, textarea:focus {{
             border-color: #0071e3;
             background: white;
@@ -165,10 +185,11 @@ async def preferences_page(email: str = "", saved: str = ""):
         <p class="subtitle">Your AI assistant will follow these rules when scheduling meetings.</p>
         {saved_banner}
         <form method="POST" action="/preferences">
+            <input type="hidden" name="token" value="{token_val}">
             <div class="field">
                 <label>Your Email</label>
-                <input type="email" name="email" value="{email_val}" placeholder="you@gmail.com" required>
-                <p class="email-note">Used to identify your preferences.</p>
+                <input type="email" value="{email_val}" readonly>
+                <p class="email-note">Preferences are saved to this address.</p>
             </div>
             <div class="field">
                 <label>Working Hours</label>
@@ -216,7 +237,7 @@ async def preferences_page(email: str = "", saved: str = ""):
 @router.post("/preferences", response_class=HTMLResponse)
 async def save_preferences(
     request: Request,
-    email: str = Form(""),
+    token: str = Form(""),
     work_start: str = Form("09:00"),
     work_end: str = Form("17:00"),
     timezone: str = Form(""),
@@ -224,6 +245,11 @@ async def save_preferences(
     default_duration: str = Form(""),
     notes: str = Form(""),
 ):
+    # The email comes only from the verified token, never from the form
+    email = verify_token(token)
+    if not email:
+        return HTMLResponse(EXPIRED_PAGE, status_code=403)
+
     form_data = await request.form()
     no_days = list(form_data.getlist("no_days"))
 
@@ -237,12 +263,10 @@ async def save_preferences(
         "notes": notes or None,
     }
 
-    if email:
-        update_preferences(email.lower(), new_prefs)
-        logger.info(f"Preferences updated via UI for {email}")
+    update_preferences(email, new_prefs)
+    logger.info(f"Preferences updated via UI for {email}")
 
-    from urllib.parse import quote
-    return RedirectResponse(url=f"/preferences?email={quote(email)}&saved=1", status_code=303)
+    return RedirectResponse(url=f"/preferences?token={quote(token)}&saved=1", status_code=303)
 
 
 @router.get("/privacy", response_class=HTMLResponse)
