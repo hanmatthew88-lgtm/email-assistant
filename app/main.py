@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Email AI Assistant")
 app.include_router(gmail_router)
+app.include_router(preferences_router)
 
 graph = GraphClient(
     tenant_id=os.environ["AZURE_TENANT_ID"],
