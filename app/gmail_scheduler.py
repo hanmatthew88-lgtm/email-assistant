@@ -3,9 +3,14 @@ Gmail-specific scheduling handler.
 
 Slots are searched in the user's own timezone, and any dates/times the sender
 asked for ("Thursday at 2pm") are tried first.
+
+Reschedule / cancel act on the existing calendar event instead of creating a
+new one. Events are tagged with the email thread they were created from, so a
+reply in that thread maps straight back to the meeting.
 """
 
 import os
+import html as html_lib
 import logging
 from datetime import datetime, date, time, timedelta, timezone as dt_timezone
 from zoneinfo import ZoneInfo
@@ -22,11 +27,19 @@ logger = logging.getLogger(__name__)
 
 DAY_NAMES = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 MAX_LOOKAHEAD_DAYS = 60
+EVENT_LOOKUP_DAYS = 90
+SIGNOFF = "<p>Thanks,<br>Scheduling Assistant</p>"
 
 
 async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule: bool = False):
     import asyncio
     loop = asyncio.get_running_loop()
+
+    async def send(html: str):
+        await loop.run_in_executor(
+            None,
+            lambda: client.send_reply(parsed["thread_id"], parsed["from"], parsed["subject"], html)
+        )
 
     # Load this user's preferences
     from app.preferences_store import get_preferences, update_preferences
@@ -44,12 +57,8 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
             update_preferences(sender, new_prefs)
             reply_html = await draft_preferences_confirmation(new_prefs)
         else:
-            reply_html = "<p>Hi,</p><p>I didn't catch any specific preferences — could you be more specific? For example: \"Don't schedule me before 10am\" or \"No meetings on Fridays\".</p><p>Thanks,<br>Scheduling Assistant</p>"
-
-        await loop.run_in_executor(
-            None,
-            lambda: client.send_reply(parsed["thread_id"], parsed["from"], parsed["subject"], reply_html)
-        )
+            reply_html = "<p>Hi,</p><p>I didn't catch any specific preferences — could you be more specific? For example: \"Don't schedule me before 10am\" or \"No meetings on Fridays\".</p>" + SIGNOFF
+        await send(reply_html)
         return
 
     # Handle "show my preferences" — reply with a secure, expiring link
@@ -57,15 +66,10 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         from app.preferences_auth import make_token
         base_url = os.environ.get("WEBHOOK_PUBLIC_URL", "https://assistant-ri2a.onrender.com")
         link = f"{base_url}/preferences?token={make_token(sender)}"
-        reply_html = (
+        await send(
             "<p>Hi,</p>"
             "<p>You can view and update your scheduling preferences here (link valid for 24 hours):</p>"
-            f"<p><a href='{link}'>{link}</a></p>"
-            "<p>Thanks,<br>Scheduling Assistant</p>"
-        )
-        await loop.run_in_executor(
-            None,
-            lambda: client.send_reply(parsed["thread_id"], parsed["from"], parsed["subject"], reply_html)
+            f"<p><a href='{link}'>{link}</a></p>" + SIGNOFF
         )
         return
 
@@ -73,38 +77,22 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         logger.info("No scheduling intent — skipping")
         return
 
-    duration = extracted.get("duration_minutes") or user_prefs.get("default_duration") or 30
-    urgency = extracted.get("urgency", "flexible")
-    min_notice = timedelta(hours=user_prefs.get("min_notice_hours", 1))
-
     # Step 2: Work out which timezone to schedule in
     tz_name, tz, req_tz = await loop.run_in_executor(
         None, lambda: _resolve_timezones(client, extracted, user_prefs, sender)
     )
 
-    # Step 3: Build the search window (in the user's timezone)
-    now = datetime.now(tz)
-    earliest = now + min_notice
-    if urgency == "asap":
-        window_end = now + timedelta(days=2)
-    elif urgency == "this_week":
-        window_end = now + timedelta(days=5)
-    elif urgency == "next_week":
-        days_until_monday = (7 - now.weekday()) % 7 or 7
-        monday = (now + timedelta(days=days_until_monday)).replace(hour=0, minute=0, second=0, microsecond=0)
-        earliest = max(earliest, monday)
-        window_end = monday + timedelta(days=5)
-    else:
-        window_end = now + timedelta(days=14)
-
-    # Dates / times the sender asked for
-    req_dates = _parse_dates(extracted.get("preferred_dates"), now.date())
-    req_times = _parse_times(extracted.get("preferred_times"))
-    if req_dates:
-        window_end = max(
-            window_end,
-            datetime.combine(req_dates[-1] + timedelta(days=1), time(0, 0), tzinfo=tz),
+    # Reschedule / cancel act on an existing event
+    if intent in ("reschedule", "cancel"):
+        await _handle_existing_meeting(
+            client, parsed, extracted, intent, sender, user_prefs, tz_name, tz, req_tz, send, loop
         )
+        return
+
+    duration = extracted.get("duration_minutes") or user_prefs.get("default_duration") or 30
+
+    # Step 3: Build the search window (in the user's timezone)
+    earliest, window_end, req_dates, req_times = _build_window(tz, extracted, user_prefs)
 
     # Step 4: Get attendees
     attendees = _extract_attendees(parsed, client.assistant_email)
@@ -122,13 +110,9 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
     )
 
     if not slot:
-        await loop.run_in_executor(
-            None,
-            lambda: client.send_reply(
-                parsed["thread_id"], parsed["from"], parsed["subject"],
-                "<p>Hi,</p><p>I wasn't able to find a time that works for everyone. "
-                "Could you suggest a few times?</p><p>Thanks,<br>Scheduling Assistant</p>"
-            )
+        await send(
+            "<p>Hi,</p><p>I wasn't able to find a time that works for everyone. "
+            "Could you suggest a few times?</p>" + SIGNOFF
         )
         return
 
@@ -139,11 +123,9 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
     meeting_title = extracted.get("meeting_title") or await suggest_meeting_title(
         parsed["subject"], parsed["body"]
     )
-    if reschedule:
-        meeting_title = f"[Rescheduled] {meeting_title}"
 
-    # Step 7: Create Google Calendar event
-    event = _build_google_event(meeting_title, start_dt, end_dt, attendees, tz_name)
+    # Step 7: Create Google Calendar event (tagged with this email thread)
+    event = _build_google_event(meeting_title, start_dt, end_dt, attendees, tz_name, parsed.get("thread_id"))
     created = await loop.run_in_executor(
         None, lambda: client.create_event(parsed["from"], event)
     )
@@ -152,32 +134,216 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
     # Step 8: Confirmation reply (mention it if we couldn't honour the request)
     note = ""
     if (req_dates or req_times) and not matched:
-        note = (
-            f"The requested time ({_describe_request(req_dates, req_times)}) wasn't available "
-            "for everyone, so this is the closest open time."
-        )
-
-    formatted_start = start_dt.strftime("%A, %B %-d at %-I:%M %p")
-    formatted_end = end_dt.strftime("%-I:%M %p")
-    tz_label = start_dt.tzname() or tz_name
+        note = _not_matched_note(req_dates, req_times)
 
     reply_html = await draft_confirmation_email(
         meeting_title=meeting_title,
-        start_time=formatted_start,
-        end_time=formatted_end,
+        start_time=start_dt.strftime("%A, %B %-d at %-I:%M %p"),
+        end_time=end_dt.strftime("%-I:%M %p"),
         attendees=attendees,
-        timezone=tz_label,
+        timezone=start_dt.tzname() or tz_name,
         original_email=parsed,
         note=note,
     )
+    await send(reply_html)
 
+
+# ── Reschedule / cancel ───────────────────────────────────────────────────────
+
+async def _handle_existing_meeting(client, parsed, extracted, intent, sender, user_prefs,
+                                   tz_name, tz, req_tz, send, loop):
+    found, how = await loop.run_in_executor(
+        None, lambda: _find_events(client, parsed.get("thread_id"), sender)
+    )
+
+    if not found:
+        await send(
+            "<p>Hi,</p><p>I couldn't find an upcoming meeting that I scheduled for you. "
+            "If you'd like a new one, just tell me when.</p>" + SIGNOFF
+        )
+        return
+
+    if len(found) > 1:
+        # Several upcoming meetings and no way to tell which one is meant
+        items = "".join(
+            f"<li>{html_lib.escape(e.get('summary') or 'Meeting')} — {_describe_when(_event_times(e)[0], tz)}</li>"
+            for e in found[:5]
+        )
+        verb = "cancel" if intent == "cancel" else "move"
+        await send(
+            f"<p>Hi,</p><p>You have a few upcoming meetings with me, so I'm not sure which one to {verb}:</p>"
+            f"<ul>{items}</ul>"
+            f"<p>Please reply to the confirmation email for the meeting you mean and I'll take care of it.</p>"
+            + SIGNOFF
+        )
+        return
+
+    event = found[0]
+    title = event.get("summary") or "Meeting"
+    old_start, old_end = _event_times(event)
+    old_when = _describe_when(old_start, tz)
+    cal = client._calendar_oauth
+
+    # ── Cancel ──
+    if intent == "cancel":
+        await loop.run_in_executor(
+            None,
+            lambda: cal.events().delete(
+                calendarId="primary", eventId=event["id"], sendUpdates="all"
+            ).execute()
+        )
+        logger.info(f"Event cancelled: {event['id']} — {title}")
+        await send(
+            f"<p>Hi,</p><p>I've cancelled <strong>{html_lib.escape(title)}</strong> ({old_when}). "
+            "Cancellation notices have been sent to all attendees.</p>" + SIGNOFF
+        )
+        return
+
+    # ── Reschedule ──
+    attendees = sorted({
+        a["email"].lower() for a in event.get("attendees", [])
+        if a.get("email") and not a.get("self") and not a.get("resource")
+        and a["email"].lower() != client.assistant_email.lower()
+    })
+    old_duration = int((old_end - old_start).total_seconds() // 60)
+    duration = extracted.get("duration_minutes") or old_duration
+
+    earliest, window_end, req_dates, req_times = _build_window(tz, extracted, user_prefs)
+
+    slot = await loop.run_in_executor(
+        None,
+        lambda: _find_free_slot(
+            client, attendees, tz, req_tz, user_prefs,
+            req_dates, req_times, duration, earliest, window_end,
+            ignore_interval=(old_start, old_end), skip_start=old_start,
+        )
+    )
+
+    if not slot:
+        await send(
+            f"<p>Hi,</p><p>I couldn't find a new time for <strong>{html_lib.escape(title)}</strong> "
+            f"that works for everyone, so it's still on for {old_when}. "
+            "Could you suggest a few other times?</p>" + SIGNOFF
+        )
+        return
+
+    start_dt, end_dt, matched = slot
+    body = {
+        "start": {"dateTime": start_dt.isoformat(), "timeZone": tz_name},
+        "end":   {"dateTime": end_dt.isoformat(),   "timeZone": tz_name},
+    }
     await loop.run_in_executor(
         None,
-        lambda: client.send_reply(parsed["thread_id"], parsed["from"], parsed["subject"], reply_html)
+        lambda: cal.events().patch(
+            calendarId="primary", eventId=event["id"], body=body, sendUpdates="all"
+        ).execute()
     )
+    logger.info(f"Event moved: {event['id']} — {title} | {old_start.isoformat()} -> {start_dt.isoformat()}")
+
+    notes = [f"This replaces the earlier time ({old_when})."]
+    if (req_dates or req_times) and not matched:
+        notes.append(_not_matched_note(req_dates, req_times))
+
+    reply_html = await draft_confirmation_email(
+        meeting_title=title,
+        start_time=start_dt.strftime("%A, %B %-d at %-I:%M %p"),
+        end_time=end_dt.strftime("%-I:%M %p"),
+        attendees=attendees,
+        timezone=start_dt.tzname() or tz_name,
+        original_email=parsed,
+        note=" ".join(notes),
+    )
+    await send(reply_html)
+
+
+def _find_events(client: GmailClient, thread_id: str, sender: str):
+    """
+    Find the upcoming meeting(s) the sender is asking about.
+    Returns (events, how):
+      - ("thread")   one event created from this email thread
+      - ("attendee") every upcoming event the sender is invited to, soonest first
+    The sender must be an attendee, so people can only touch their own meetings.
+    """
+    cal = client._calendar_oauth
+    now = datetime.now(dt_timezone.utc)
+
+    def listing(**extra):
+        resp = cal.events().list(
+            calendarId="primary",
+            timeMin=now.isoformat(),
+            singleEvents=True,
+            orderBy="startTime",
+            maxResults=50,
+            **extra,
+        ).execute()
+        return [
+            e for e in resp.get("items", [])
+            if e.get("status") != "cancelled"
+            and "dateTime" in e.get("start", {})
+            and _has_attendee(e, sender)
+        ]
+
+    if thread_id:
+        by_thread = listing(privateExtendedProperty=f"threadId={thread_id}")
+        if by_thread:
+            return by_thread[:1], "thread"
+
+    upcoming = listing(timeMax=(now + timedelta(days=EVENT_LOOKUP_DAYS)).isoformat())
+    return upcoming, "attendee"
+
+
+def _has_attendee(event: dict, email: str) -> bool:
+    email = email.lower()
+    return any((a.get("email") or "").lower() == email for a in event.get("attendees", []))
+
+
+def _event_times(event: dict):
+    def parse(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parse(event["start"]["dateTime"]), parse(event["end"]["dateTime"])
+
+
+def _describe_when(dt: datetime, tz) -> str:
+    return dt.astimezone(tz).strftime("%A, %B %-d at %-I:%M %p %Z")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _build_window(tz, extracted: dict, user_prefs: dict):
+    """Returns (earliest, window_end, req_dates, req_times), all in the user's timezone."""
+    urgency = extracted.get("urgency", "flexible")
+    min_notice = timedelta(hours=user_prefs.get("min_notice_hours", 1))
+
+    now = datetime.now(tz)
+    earliest = now + min_notice
+    if urgency == "asap":
+        window_end = now + timedelta(days=2)
+    elif urgency == "this_week":
+        window_end = now + timedelta(days=5)
+    elif urgency == "next_week":
+        days_until_monday = (7 - now.weekday()) % 7 or 7
+        monday = (now + timedelta(days=days_until_monday)).replace(hour=0, minute=0, second=0, microsecond=0)
+        earliest = max(earliest, monday)
+        window_end = monday + timedelta(days=5)
+    else:
+        window_end = now + timedelta(days=14)
+
+    req_dates = _parse_dates(extracted.get("preferred_dates"), now.date())
+    req_times = _parse_times(extracted.get("preferred_times"))
+    if req_dates:
+        window_end = max(
+            window_end,
+            datetime.combine(req_dates[-1] + timedelta(days=1), time(0, 0), tzinfo=tz),
+        )
+    return earliest, window_end, req_dates, req_times
+
+
+def _not_matched_note(req_dates: list, req_times: list) -> str:
+    return (
+        f"The requested time ({_describe_request(req_dates, req_times)}) wasn't available "
+        "for everyone, so this is the closest open time."
+    )
+
 
 def _load_zone(name):
     if not name:
@@ -292,9 +458,24 @@ def _days_between(earliest: datetime, window_end: datetime, tz) -> list:
     return days
 
 
+def _subtract(busy: tuple, ignore: tuple) -> list:
+    """Remove the `ignore` interval from a busy interval (may leave 0, 1 or 2 pieces)."""
+    b_start, b_end = busy
+    i_start, i_end = ignore
+    if i_end <= b_start or i_start >= b_end:
+        return [busy]
+    pieces = []
+    if b_start < i_start:
+        pieces.append((b_start, i_start))
+    if b_end > i_end:
+        pieces.append((i_end, b_end))
+    return pieces
+
+
 def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dict,
                     req_dates: list, req_times: list, duration_minutes: int,
-                    earliest: datetime, window_end: datetime):
+                    earliest: datetime, window_end: datetime,
+                    ignore_interval=None, skip_start=None):
     """
     Returns (start, end, matched_request) or None.
 
@@ -305,6 +486,10 @@ def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dic
       4. any working-hours slot in the search window
     Working hours, blocked days, minimum notice and everyone's busy times are
     always enforced, even for a requested time.
+
+    When moving an existing meeting, `ignore_interval` is the meeting's current
+    time (so it doesn't block itself) and `skip_start` is its current start
+    (so it never "moves" to the same time).
     """
     prefs = prefs or {}
     work_start = _parse_hhmm(prefs.get("work_start"), time(9, 0))
@@ -322,10 +507,14 @@ def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dic
     busy_intervals = []
     for calendar_data in busy.get("calendars", {}).values():
         for period in calendar_data.get("busy", []):
-            busy_intervals.append((
+            interval = (
                 datetime.fromisoformat(period["start"].replace("Z", "+00:00")),
                 datetime.fromisoformat(period["end"].replace("Z", "+00:00")),
-            ))
+            )
+            if ignore_interval:
+                busy_intervals.extend(_subtract(interval, ignore_interval))
+            else:
+                busy_intervals.append(interval)
 
     # Build candidates in priority order
     candidates = []
@@ -364,6 +553,8 @@ def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dic
     # Pick the first candidate that is actually allowed and free
     for start, matched in candidates:
         end = start + delta
+        if skip_start is not None and start == skip_start:
+            continue
         if start < earliest or end > window_end:
             continue
         if start.date() != end.date():
@@ -379,8 +570,9 @@ def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dic
     return None
 
 
-def _build_google_event(title: str, start: datetime, end: datetime, attendees: list, tz_name: str) -> dict:
-    return {
+def _build_google_event(title: str, start: datetime, end: datetime, attendees: list,
+                        tz_name: str, thread_id: str = None) -> dict:
+    event = {
         "summary": title,
         "start": {"dateTime": start.isoformat(), "timeZone": tz_name},
         "end":   {"dateTime": end.isoformat(),   "timeZone": tz_name},
@@ -394,3 +586,7 @@ def _build_google_event(title: str, start: datetime, end: datetime, attendees: l
         "guestsCanModify": False,
         "sendUpdates": "all",
     }
+    if thread_id:
+        # Lets a later reply in this thread find (and move or cancel) this meeting
+        event["extendedProperties"] = {"private": {"threadId": thread_id}}
+    return event
