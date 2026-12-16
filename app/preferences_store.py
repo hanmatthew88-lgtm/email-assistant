@@ -9,7 +9,8 @@ import os
 
 logger = logging.getLogger(__name__)
 
-PREFS_FILE = "/opt/render/project/src/data/preferences.json"
+DATA_DIR = os.environ.get("DATA_DIR", "/opt/render/project/src/data")
+PREFS_FILE = os.path.join(DATA_DIR, "preferences.json")
 
 
 def _load() -> dict:

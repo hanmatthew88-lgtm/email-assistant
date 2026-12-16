@@ -18,7 +18,9 @@ router = APIRouter(prefix="/gmail")
 
 _client: GmailClient = None
 
-HISTORY_IDS_FILE = "/opt/render/project/src/data/history_ids.json"
+HISTORY_IDS_FILE = os.path.join(
+    os.environ.get("DATA_DIR", "/opt/render/project/src/data"), "history_ids.json"
+)
 
 
 def _load_history_ids() -> dict:
