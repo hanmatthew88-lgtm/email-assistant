@@ -59,6 +59,15 @@ Field rules:
 - timezone: the IANA timezone the sender names for those times ("EST" or "Eastern" is
   "America/New_York", "PT" is "America/Los_Angeles"). Use null if no timezone is mentioned.
 
+Use intent "schedule" only for a NEW meeting that does not exist yet.
+Use intent "reschedule" when the sender wants to move, change, push back or pull forward a meeting
+that already exists ("can we move this to Monday?", "push our call to 3pm", "I need a different
+time", "can we do Friday instead?"). Any wording about moving or changing an existing meeting is
+"reschedule", not "schedule". For reschedule, preferred_dates / preferred_times are the NEW time
+being asked for.
+Use intent "cancel" when the sender wants a meeting called off ("cancel this", "cancel our
+meeting", "never mind, no need to meet", "we won't need the call").
+
 Use intent "update_preferences" when the email is telling the assistant about the user's
 scheduling preferences rather than requesting a specific meeting.
 Use intent "view_preferences" when the user asks to see, check, or change their saved
@@ -73,6 +82,12 @@ Examples:
 - "Can we meet next week?" → schedule, urgency next_week, preferred_dates [] and preferred_times []
 - "Can we meet Thursday at 2pm ET?" → schedule, preferred_dates [the next Thursday],
   preferred_times ["14:00"], timezone "America/New_York"
+- "Can we move this to Monday at 10am?" → reschedule, preferred_dates [the next Monday],
+  preferred_times ["10:00"]
+- "Something came up, can we push this to next week?" → reschedule, urgency next_week
+- "Can we do Friday instead?" → reschedule, preferred_dates [the next Friday]
+- "Please cancel this meeting" → cancel
+- "Actually, we don't need to meet anymore" → cancel
 
 For scheduling intents, the "preferences" field can be null.
 For update_preferences, extract whatever preferences are mentioned.
