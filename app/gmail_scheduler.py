@@ -1,10 +1,14 @@
 """
 Gmail-specific scheduling handler.
+
+Slots are searched in the user's own timezone, and any dates/times the sender
+asked for ("Thursday at 2pm") are tried first.
 """
 
 import os
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, date, time, timedelta, timezone as dt_timezone
+from zoneinfo import ZoneInfo
 
 from app.gmail_client import GmailClient
 from app.ai_extractor import (
@@ -16,9 +20,13 @@ from app.ai_extractor import (
 
 logger = logging.getLogger(__name__)
 
+DAY_NAMES = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+MAX_LOOKAHEAD_DAYS = 60
+
 
 async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule: bool = False):
     import asyncio
+    loop = asyncio.get_running_loop()
 
     # Load this user's preferences
     from app.preferences_store import get_preferences, update_preferences
@@ -38,7 +46,6 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         else:
             reply_html = "<p>Hi,</p><p>I didn't catch any specific preferences — could you be more specific? For example: \"Don't schedule me before 10am\" or \"No meetings on Fridays\".</p><p>Thanks,<br>Scheduling Assistant</p>"
 
-        loop = asyncio.get_event_loop()
         await loop.run_in_executor(
             None,
             lambda: client.send_reply(parsed["thread_id"], parsed["from"], parsed["subject"], reply_html)
@@ -56,7 +63,6 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
             f"<p><a href='{link}'>{link}</a></p>"
             "<p>Thanks,<br>Scheduling Assistant</p>"
         )
-        loop = asyncio.get_event_loop()
         await loop.run_in_executor(
             None,
             lambda: client.send_reply(parsed["thread_id"], parsed["from"], parsed["subject"], reply_html)
@@ -69,40 +75,53 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
 
     duration = extracted.get("duration_minutes") or user_prefs.get("default_duration") or 30
     urgency = extracted.get("urgency", "flexible")
-
-    # Apply min notice from preferences
     min_notice = timedelta(hours=user_prefs.get("min_notice_hours", 1))
 
-    # Build search window
-    now = datetime.now(timezone.utc)
+    # Step 2: Work out which timezone to schedule in
+    tz_name, tz, req_tz = await loop.run_in_executor(
+        None, lambda: _resolve_timezones(client, extracted, user_prefs, sender)
+    )
+
+    # Step 3: Build the search window (in the user's timezone)
+    now = datetime.now(tz)
+    earliest = now + min_notice
     if urgency == "asap":
-        search_start = now + min_notice
-        search_end = now + timedelta(days=2)
+        window_end = now + timedelta(days=2)
     elif urgency == "this_week":
-        search_start = now + min_notice
-        search_end = now + timedelta(days=5)
+        window_end = now + timedelta(days=5)
     elif urgency == "next_week":
         days_until_monday = (7 - now.weekday()) % 7 or 7
-        search_start = (now + timedelta(days=days_until_monday)).replace(hour=9, minute=0, second=0)
-        search_end = search_start + timedelta(days=5)
+        monday = (now + timedelta(days=days_until_monday)).replace(hour=0, minute=0, second=0, microsecond=0)
+        earliest = max(earliest, monday)
+        window_end = monday + timedelta(days=5)
     else:
-        search_start = now + min_notice
-        search_end = now + timedelta(days=14)
+        window_end = now + timedelta(days=14)
 
-    # Get attendees
+    # Dates / times the sender asked for
+    req_dates = _parse_dates(extracted.get("preferred_dates"), now.date())
+    req_times = _parse_times(extracted.get("preferred_times"))
+    if req_dates:
+        window_end = max(
+            window_end,
+            datetime.combine(req_dates[-1] + timedelta(days=1), time(0, 0), tzinfo=tz),
+        )
+
+    # Step 4: Get attendees
     attendees = _extract_attendees(parsed, client.assistant_email)
     if not attendees:
         logger.warning("No attendees — cannot schedule")
         return
 
-    # Find a free slot (respecting user preferences)
-    slot = await asyncio.get_event_loop().run_in_executor(
+    # Step 5: Find a free slot (respecting preferences and the sender's request)
+    slot = await loop.run_in_executor(
         None,
-        lambda: _find_free_slot(client, attendees, search_start, search_end, duration, user_prefs)
+        lambda: _find_free_slot(
+            client, attendees, tz, req_tz, user_prefs,
+            req_dates, req_times, duration, earliest, window_end,
+        )
     )
 
     if not slot:
-        loop = asyncio.get_event_loop()
         await loop.run_in_executor(
             None,
             lambda: client.send_reply(
@@ -113,49 +132,134 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         )
         return
 
-    start_dt, end_dt = slot
+    start_dt, end_dt, matched = slot
+    logger.info(f"Chose slot {start_dt.isoformat()} ({tz_name}) | matched request: {matched}")
 
-    # Meeting title
+    # Step 6: Meeting title
     meeting_title = extracted.get("meeting_title") or await suggest_meeting_title(
         parsed["subject"], parsed["body"]
     )
     if reschedule:
         meeting_title = f"[Rescheduled] {meeting_title}"
 
-    # Create Google Calendar event
-    event = _build_google_event(meeting_title, start_dt, end_dt, attendees)
-    loop = asyncio.get_event_loop()
+    # Step 7: Create Google Calendar event
+    event = _build_google_event(meeting_title, start_dt, end_dt, attendees, tz_name)
     created = await loop.run_in_executor(
         None, lambda: client.create_event(parsed["from"], event)
     )
     logger.info(f"Event created: {created.get('id')} — {meeting_title}")
 
-    # Format times in user's timezone
-    tz = extracted.get("timezone") or user_prefs.get("timezone") or "UTC"
-    try:
-        import zoneinfo
-        user_tz = zoneinfo.ZoneInfo(tz)
-        local_start = start_dt.astimezone(user_tz)
-        local_end = end_dt.astimezone(user_tz)
-    except Exception:
-        local_start = start_dt
-        local_end = end_dt
-    formatted_start = local_start.strftime("%A, %B %-d at %-I:%M %p") + f" ({tz})"
-    formatted_end = local_end.strftime("%-I:%M %p")
+    # Step 8: Confirmation reply (mention it if we couldn't honour the request)
+    note = ""
+    if (req_dates or req_times) and not matched:
+        note = (
+            f"The requested time ({_describe_request(req_dates, req_times)}) wasn't available "
+            "for everyone, so this is the closest open time."
+        )
+
+    formatted_start = start_dt.strftime("%A, %B %-d at %-I:%M %p")
+    formatted_end = end_dt.strftime("%-I:%M %p")
+    tz_label = start_dt.tzname() or tz_name
 
     reply_html = await draft_confirmation_email(
         meeting_title=meeting_title,
         start_time=formatted_start,
         end_time=formatted_end,
         attendees=attendees,
-        timezone=tz,
+        timezone=tz_label,
         original_email=parsed,
+        note=note,
     )
 
     await loop.run_in_executor(
         None,
         lambda: client.send_reply(parsed["thread_id"], parsed["from"], parsed["subject"], reply_html)
     )
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _load_zone(name):
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return None
+
+
+def _resolve_timezones(client: GmailClient, extracted: dict, user_prefs: dict, sender: str):
+    """
+    Returns (tz_name, tz, req_tz).
+
+    tz     — the user's own timezone, used for working hours and the confirmation.
+             Order: saved preference, the sender's Google Calendar timezone,
+             the timezone named in the email, then UTC.
+    req_tz — the timezone the sender's requested times are in (the one named in
+             the email, otherwise the same as tz).
+    """
+    email_tz_name = extracted.get("timezone")
+    email_tz = _load_zone(email_tz_name)
+
+    name = user_prefs.get("timezone")
+    tz = _load_zone(name)
+
+    if not tz:
+        try:
+            cal = client._calendar or client._calendar_oauth
+            cal_name = cal.calendars().get(calendarId=sender).execute().get("timeZone")
+            tz = _load_zone(cal_name)
+            name = cal_name
+        except Exception as e:
+            logger.info(f"Could not read calendar timezone for {sender}: {e}")
+
+    if not tz and email_tz:
+        tz, name = email_tz, email_tz_name
+
+    if not tz:
+        tz, name = ZoneInfo("UTC"), "UTC"
+
+    return name, tz, (email_tz or tz)
+
+
+def _parse_hhmm(value, default=None):
+    try:
+        hour, minute = str(value).split(":")[:2]
+        return time(int(hour), int(minute))
+    except Exception:
+        return default
+
+
+def _parse_times(values) -> list:
+    out = []
+    for value in values or []:
+        parsed = _parse_hhmm(value)
+        if parsed and parsed not in out:
+            out.append(parsed)
+    return out
+
+
+def _parse_dates(values, today: date) -> list:
+    """Keep valid dates that are today or later and not too far out."""
+    out = []
+    limit = today + timedelta(days=MAX_LOOKAHEAD_DAYS)
+    for value in values or []:
+        try:
+            d = date.fromisoformat(str(value))
+        except Exception:
+            continue
+        if today <= d <= limit and d not in out:
+            out.append(d)
+    return sorted(out)
+
+
+def _describe_request(req_dates: list, req_times: list) -> str:
+    parts = []
+    if req_dates:
+        parts.append(" / ".join(d.strftime("%A, %B %-d") for d in req_dates))
+    if req_times:
+        parts.append(" / ".join(t.strftime("%-I:%M %p") for t in req_times))
+    return " at ".join(parts)
 
 
 def _extract_attendees(parsed: dict, assistant_email: str) -> list:
@@ -167,18 +271,52 @@ def _extract_attendees(parsed: dict, assistant_email: str) -> list:
     return list(emails)
 
 
-def _find_free_slot(client: GmailClient, attendees: list, search_start: datetime,
-                    search_end: datetime, duration_minutes: int, user_prefs: dict = None):
-    prefs = user_prefs or {}
-    work_start_hour = int((prefs.get("work_start") or "09:00").split(":")[0])
-    work_end_hour = int((prefs.get("work_end") or "17:00").split(":")[0])
-    no_days = [d.lower() for d in (prefs.get("no_days") or [])]
-    day_names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+def _slots_on_day(day: date, tz, work_start: time, work_end: time, delta: timedelta) -> list:
+    """Every 30-minute start time on `day` that fits inside working hours."""
+    out = []
+    cur = datetime.combine(day, work_start, tzinfo=tz)
+    limit = datetime.combine(day, work_end, tzinfo=tz)
+    while cur + delta <= limit:
+        out.append(cur)
+        cur += timedelta(minutes=30)
+    return out
+
+
+def _days_between(earliest: datetime, window_end: datetime, tz) -> list:
+    day = earliest.astimezone(tz).date()
+    last = window_end.astimezone(tz).date()
+    days = []
+    while day <= last:
+        days.append(day)
+        day += timedelta(days=1)
+    return days
+
+
+def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dict,
+                    req_dates: list, req_times: list, duration_minutes: int,
+                    earliest: datetime, window_end: datetime):
+    """
+    Returns (start, end, matched_request) or None.
+
+    Candidates are tried in priority order:
+      1. the requested date AND time
+      2. the requested date at any time inside working hours
+      3. the requested time on any day
+      4. any working-hours slot in the search window
+    Working hours, blocked days, minimum notice and everyone's busy times are
+    always enforced, even for a requested time.
+    """
+    prefs = prefs or {}
+    work_start = _parse_hhmm(prefs.get("work_start"), time(9, 0))
+    work_end = _parse_hhmm(prefs.get("work_end"), time(17, 0))
+    no_days = {d.lower() for d in (prefs.get("no_days") or [])}
+    delta = timedelta(minutes=duration_minutes)
+    has_request = bool(req_dates or req_times)
 
     busy = client.find_free_slots(
         emails=attendees,
-        start=search_start.isoformat(),
-        end=search_end.isoformat(),
+        start=earliest.astimezone(dt_timezone.utc).isoformat(),
+        end=window_end.astimezone(dt_timezone.utc).isoformat(),
     )
 
     busy_intervals = []
@@ -189,49 +327,63 @@ def _find_free_slot(client: GmailClient, attendees: list, search_start: datetime
                 datetime.fromisoformat(period["end"].replace("Z", "+00:00")),
             ))
 
-    candidate = search_start.replace(minute=0, second=0, microsecond=0)
-    if candidate.hour < work_start_hour:
-        candidate = candidate.replace(hour=work_start_hour)
+    # Build candidates in priority order
+    candidates = []
+    seen = set()
 
-    delta = timedelta(minutes=duration_minutes)
-    increment = timedelta(minutes=30)
+    def add(start: datetime, matched: bool):
+        if start not in seen:
+            seen.add(start)
+            candidates.append((start, matched))
 
-    while candidate < search_end:
-        # Skip outside working hours
-        if candidate.hour < work_start_hour or candidate.hour >= work_end_hour:
-            candidate = candidate.replace(hour=work_start_hour) + timedelta(days=1)
+    days = _days_between(earliest, window_end, tz)
+
+    if req_dates and req_times:
+        for d in req_dates:
+            for t in req_times:
+                add(datetime.combine(d, t, tzinfo=req_tz).astimezone(tz), True)
+    if req_dates:
+        for d in req_dates:
+            day_slots = _slots_on_day(d, tz, work_start, work_end, delta)
+            if req_times:
+                # Closest to the requested time first (e.g. 2:30pm before 9am)
+                targets = [
+                    datetime.combine(d, t, tzinfo=req_tz).astimezone(tz) for t in req_times
+                ]
+                day_slots.sort(key=lambda s: min(abs(s - target) for target in targets))
+            for start in day_slots:
+                add(start, not req_times)
+    elif req_times:
+        for d in days:
+            for t in req_times:
+                add(datetime.combine(d, t, tzinfo=tz), True)
+    for d in days:
+        for start in _slots_on_day(d, tz, work_start, work_end, delta):
+            add(start, not has_request)
+
+    # Pick the first candidate that is actually allowed and free
+    for start, matched in candidates:
+        end = start + delta
+        if start < earliest or end > window_end:
             continue
-        # Skip weekends
-        if candidate.weekday() >= 5:
-            candidate += timedelta(days=1)
+        if start.date() != end.date():
             continue
-        # Skip user's blocked days
-        if day_names[candidate.weekday()] in no_days:
-            candidate += timedelta(days=1)
+        if start.time() < work_start or end.time() > work_end:
             continue
-
-        slot_end = candidate + delta
-        if slot_end.hour > work_end_hour:
-            candidate += increment
+        if start.weekday() >= 5 or DAY_NAMES[start.weekday()] in no_days:
             continue
-
-        overlap = any(
-            candidate < b_end and slot_end > b_start
-            for b_start, b_end in busy_intervals
-        )
-        if not overlap:
-            return candidate, slot_end
-
-        candidate += increment
+        if any(start < b_end and end > b_start for b_start, b_end in busy_intervals):
+            continue
+        return start, end, matched
 
     return None
 
 
-def _build_google_event(title: str, start: datetime, end: datetime, attendees: list) -> dict:
+def _build_google_event(title: str, start: datetime, end: datetime, attendees: list, tz_name: str) -> dict:
     return {
         "summary": title,
-        "start": {"dateTime": start.isoformat(), "timeZone": "UTC"},
-        "end":   {"dateTime": end.isoformat(),   "timeZone": "UTC"},
+        "start": {"dateTime": start.isoformat(), "timeZone": tz_name},
+        "end":   {"dateTime": end.isoformat(),   "timeZone": tz_name},
         "attendees": [{"email": e} for e in attendees],
         "conferenceData": {
             "createRequest": {

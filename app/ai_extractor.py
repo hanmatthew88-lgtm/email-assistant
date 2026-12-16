@@ -50,6 +50,15 @@ Return a JSON object with these fields:
   }}
 }}
 
+Field rules:
+- preferred_dates: specific dates the sender proposes or asks for, as YYYY-MM-DD, worked out
+  from today's date ("tomorrow" is the day after today; "Thursday" is the next upcoming
+  Thursday, never a past date). Use [] if no specific day is requested.
+- preferred_times: specific times of day the sender proposes, in 24-hour HH:MM
+  ("2pm" is "14:00", "9 or 10am" is ["09:00", "10:00"]). Use [] if no time is requested.
+- timezone: the IANA timezone the sender names for those times ("EST" or "Eastern" is
+  "America/New_York", "PT" is "America/Los_Angeles"). Use null if no timezone is mentioned.
+
 Use intent "update_preferences" when the email is telling the assistant about the user's
 scheduling preferences rather than requesting a specific meeting.
 Use intent "view_preferences" when the user asks to see, check, or change their saved
@@ -61,7 +70,9 @@ Examples:
 - "My timezone is Pacific time" → update_preferences
 - "Show my preferences" → view_preferences
 - "Can I edit my scheduling settings?" → view_preferences
-- "Can we meet next week?" → schedule
+- "Can we meet next week?" → schedule, urgency next_week, preferred_dates [] and preferred_times []
+- "Can we meet Thursday at 2pm ET?" → schedule, preferred_dates [the next Thursday],
+  preferred_times ["14:00"], timezone "America/New_York"
 
 For scheduling intents, the "preferences" field can be null.
 For update_preferences, extract whatever preferences are mentioned.
@@ -116,7 +127,10 @@ async def extract_scheduling_intent(parsed_email: dict, user_prefs: dict = None)
                 raw = raw[4:]
 
         extracted = json.loads(raw)
-        logger.info(f"Extracted intent: {extracted.get('intent')} | duration: {extracted.get('duration_minutes')}min")
+        logger.info(
+            f"Extracted intent: {extracted.get('intent')} | duration: {extracted.get('duration_minutes')}min"
+            f" | dates: {extracted.get('preferred_dates')} | times: {extracted.get('preferred_times')}"
+        )
         return extracted
 
     except json.JSONDecodeError as e:
@@ -134,7 +148,9 @@ async def draft_confirmation_email(
     attendees: list[str],
     timezone: str,
     original_email: dict,
+    note: str = "",
 ) -> str:
+    extra = f"\n- Also mention, briefly and politely: {note}" if note else ""
     prompt = f"""Write a short, friendly email reply confirming a meeting was scheduled.
 
 Meeting: {meeting_title}
@@ -143,27 +159,29 @@ End: {end_time}
 Attendees: {", ".join(attendees)}
 
 The reply should:
-- Be 2-3 sentences max
+- Be 2-3 sentences max (up to 4 if there is something extra to mention)
 - Sound natural, not robotic
 - Mention the meeting name and time
 - Say calendar invites have been sent
-- Sign off as "Scheduling Assistant"
+- Sign off as "Scheduling Assistant"{extra}
 
 Return only the HTML body of the email (use <p> tags)."""
 
     try:
         message = client.messages.create(
             model="claude-haiku-4-5",
-            max_tokens=256,
+            max_tokens=300,
             messages=[{"role": "user", "content": prompt}],
         )
         return message.content[0].text.strip()
     except Exception as e:
         logger.error(f"Failed to draft confirmation email: {e}")
+        note_html = f"<p>{note}</p>" if note else ""
         return (
             f"<p>Hi,</p>"
             f"<p>I've scheduled <strong>{meeting_title}</strong> for <strong>{start_time} ({timezone})</strong>. "
             f"Calendar invites have been sent to all attendees.</p>"
+            f"{note_html}"
             f"<p>Thanks,<br>Scheduling Assistant</p>"
         )
 
