@@ -46,8 +46,12 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
     sender = parsed["from"].lower()
     user_prefs = get_preferences(sender)
 
-    # Step 1: Extract intent (with user prefs injected into prompt)
-    extracted = await extract_scheduling_intent(parsed, user_prefs)
+    # Step 1: Extract intent (with user prefs injected into prompt). Dates like
+    # "Thursday" must be worked out in the user's own timezone, not UTC.
+    local_tz_name = await loop.run_in_executor(
+        None, lambda: _local_tz_name(client, user_prefs, sender)
+    )
+    extracted = await extract_scheduling_intent(parsed, user_prefs, tz_name=local_tz_name)
     intent = extracted.get("intent")
 
     # Handle preference updates
@@ -352,6 +356,21 @@ def _load_zone(name):
         return ZoneInfo(name)
     except Exception:
         return None
+
+
+def _local_tz_name(client: GmailClient, user_prefs: dict, sender: str):
+    """The user's timezone name from saved preferences or their calendar (None if unknown)."""
+    name = (user_prefs or {}).get("timezone")
+    if _load_zone(name):
+        return name
+    try:
+        cal = client._calendar or client._calendar_oauth
+        cal_name = cal.calendars().get(calendarId=sender).execute().get("timeZone")
+        if _load_zone(cal_name):
+            return cal_name
+    except Exception as e:
+        logger.info(f"Could not read calendar timezone for {sender}: {e}")
+    return None
 
 
 def _resolve_timezones(client: GmailClient, extracted: dict, user_prefs: dict, sender: str):

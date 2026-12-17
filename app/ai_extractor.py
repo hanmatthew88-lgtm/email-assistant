@@ -5,7 +5,8 @@ Claude API integration — extracts scheduling intent and details from emails.
 import os
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import anthropic
 
@@ -22,6 +23,9 @@ Today's date is provided in each request."""
 EXTRACTION_PROMPT = """Extract scheduling details from this email.
 
 Today's date: {today}
+
+Upcoming days (use this list to turn weekday names into dates):
+{calendar}
 
 {preferences}
 
@@ -51,9 +55,10 @@ Return a JSON object with these fields:
 }}
 
 Field rules:
-- preferred_dates: specific dates the sender proposes or asks for, as YYYY-MM-DD, worked out
-  from today's date ("tomorrow" is the day after today; "Thursday" is the next upcoming
-  Thursday, never a past date). Use [] if no specific day is requested.
+- preferred_dates: specific dates the sender proposes or asks for, as YYYY-MM-DD. Look the date
+  up in the list of upcoming days above ("tomorrow" is the day marked tomorrow; "Thursday" is the
+  first Thursday in the list after today, never a past date; "next Thursday" is the Thursday of
+  the following week). Use [] if no specific day is requested.
 - preferred_times: specific times of day the sender proposes, in 24-hour HH:MM
   ("2pm" is "14:00", "9 or 10am" is ["09:00", "10:00"]). Use [] if no time is requested.
 - timezone: the IANA timezone the sender names for those times ("EST" or "Eastern" is
@@ -110,18 +115,45 @@ The reply should:
 Return only the HTML body of the email (use <p> tags)."""
 
 
-async def extract_scheduling_intent(parsed_email: dict, user_prefs: dict = None) -> dict:
+def _local_now(tz_name: str = None) -> datetime:
+    """The current time in the user's timezone (UTC if unknown or invalid)."""
+    if tz_name:
+        try:
+            return datetime.now(ZoneInfo(tz_name))
+        except Exception:
+            pass
+    return datetime.now(timezone.utc)
+
+
+def _calendar_table(now: datetime, days: int = 21) -> str:
+    """One line per upcoming day, so weekday names never need date arithmetic."""
+    lines = []
+    for i in range(days):
+        label = (now + timedelta(days=i)).strftime("%A, %B %d, %Y (%Y-%m-%d)")
+        if i == 0:
+            label += " - today"
+        elif i == 1:
+            label += " - tomorrow"
+        lines.append(label)
+    return "\n".join(lines)
+
+
+async def extract_scheduling_intent(parsed_email: dict, user_prefs: dict = None,
+                                    tz_name: str = None) -> dict:
     """
     Use Claude to extract structured scheduling information from a parsed email.
     Optionally inject user preferences into the prompt.
+    `tz_name` is the user's timezone, so "today" and "Thursday" mean their local days.
     """
     from app.preferences_store import format_preferences_for_prompt
 
-    today = datetime.now(timezone.utc).strftime("%A, %B %d, %Y")
+    now = _local_now(tz_name or (user_prefs or {}).get("timezone"))
+    today = now.strftime("%A, %B %d, %Y")
     prefs_text = format_preferences_for_prompt(user_prefs or {})
 
     prompt = EXTRACTION_PROMPT.format(
         today=today,
+        calendar=_calendar_table(now),
         preferences=prefs_text,
         subject=parsed_email.get("subject", ""),
         body=parsed_email.get("body", "")[:2000],
