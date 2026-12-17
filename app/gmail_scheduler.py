@@ -16,6 +16,7 @@ from datetime import datetime, date, time, timedelta, timezone as dt_timezone
 from zoneinfo import ZoneInfo
 
 from app.gmail_client import GmailClient
+from app.calendar_connect import get_busy_intervals, availability_footer
 from app.ai_extractor import (
     extract_scheduling_intent,
     draft_confirmation_email,
@@ -105,11 +106,13 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         return
 
     # Step 5: Find a free slot (respecting preferences and the sender's request)
+    diag = {}
     slot = await loop.run_in_executor(
         None,
         lambda: _find_free_slot(
             client, attendees, tz, req_tz, user_prefs,
             req_dates, req_times, duration, earliest, window_end,
+            diagnostics=diag,
         )
     )
 
@@ -149,6 +152,7 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         original_email=parsed,
         note=note,
     )
+    reply_html += availability_footer(sender, diag.get("unreadable", []))
     await send(reply_html)
 
 
@@ -214,12 +218,14 @@ async def _handle_existing_meeting(client, parsed, extracted, intent, sender, us
 
     earliest, window_end, req_dates, req_times = _build_window(tz, extracted, user_prefs)
 
+    diag = {}
     slot = await loop.run_in_executor(
         None,
         lambda: _find_free_slot(
             client, attendees, tz, req_tz, user_prefs,
             req_dates, req_times, duration, earliest, window_end,
             ignore_interval=(old_start, old_end), skip_start=old_start,
+            diagnostics=diag,
         )
     )
 
@@ -257,6 +263,7 @@ async def _handle_existing_meeting(client, parsed, extracted, intent, sender, us
         original_email=parsed,
         note=" ".join(notes),
     )
+    reply_html += availability_footer(sender, diag.get("unreadable", []))
     await send(reply_html)
 
 
@@ -494,7 +501,7 @@ def _subtract(busy: tuple, ignore: tuple) -> list:
 def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dict,
                     req_dates: list, req_times: list, duration_minutes: int,
                     earliest: datetime, window_end: datetime,
-                    ignore_interval=None, skip_start=None):
+                    ignore_interval=None, skip_start=None, diagnostics=None):
     """
     Returns (start, end, matched_request) or None.
 
@@ -509,6 +516,10 @@ def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dic
     When moving an existing meeting, `ignore_interval` is the meeting's current
     time (so it doesn't block itself) and `skip_start` is its current start
     (so it never "moves" to the same time).
+
+    Busy times come from each person's own connected calendar when they have one,
+    otherwise from calendars shared with the service account. If `diagnostics` is
+    a dict, it gets an "unreadable" list: people whose calendar could not be seen.
     """
     prefs = prefs or {}
     work_start = _parse_hhmm(prefs.get("work_start"), time(9, 0))
@@ -517,23 +528,16 @@ def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dic
     delta = timedelta(minutes=duration_minutes)
     has_request = bool(req_dates or req_times)
 
-    busy = client.find_free_slots(
-        emails=attendees,
-        start=earliest.astimezone(dt_timezone.utc).isoformat(),
-        end=window_end.astimezone(dt_timezone.utc).isoformat(),
+    busy_intervals, unreadable = get_busy_intervals(
+        client,
+        attendees,
+        earliest.astimezone(dt_timezone.utc).isoformat(),
+        window_end.astimezone(dt_timezone.utc).isoformat(),
     )
-
-    busy_intervals = []
-    for calendar_data in busy.get("calendars", {}).values():
-        for period in calendar_data.get("busy", []):
-            interval = (
-                datetime.fromisoformat(period["start"].replace("Z", "+00:00")),
-                datetime.fromisoformat(period["end"].replace("Z", "+00:00")),
-            )
-            if ignore_interval:
-                busy_intervals.extend(_subtract(interval, ignore_interval))
-            else:
-                busy_intervals.append(interval)
+    if diagnostics is not None:
+        diagnostics["unreadable"] = unreadable
+    if ignore_interval:
+        busy_intervals = [piece for b in busy_intervals for piece in _subtract(b, ignore_interval)]
 
     # Build candidates in priority order
     candidates = []

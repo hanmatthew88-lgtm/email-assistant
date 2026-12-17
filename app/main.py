@@ -20,6 +20,7 @@ from app.scheduler import handle_scheduling_request
 from app.ai_extractor import extract_scheduling_intent
 from app.gmail_webhook import router as gmail_router
 from app.preferences_routes import router as preferences_router
+from app.calendar_connect import router as calendar_router
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="Email AI Assistant")
 app.include_router(gmail_router)
 app.include_router(preferences_router)
+app.include_router(calendar_router)
 
 graph = GraphClient(
     tenant_id=os.environ["AZURE_TENANT_ID"],
