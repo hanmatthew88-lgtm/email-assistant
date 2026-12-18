@@ -93,11 +93,36 @@ def _fernet():
         return None
 
 
+def config_problems() -> list:
+    """Names of the settings that are missing or invalid (empty list = all good)."""
+    problems = []
+    if not _client_id():
+        problems.append("GOOGLE_OAUTH_CLIENT_ID")
+    if not _client_secret():
+        problems.append("GOOGLE_OAUTH_CLIENT_SECRET")
+    if not os.environ.get("PREFS_SECRET"):
+        problems.append("PREFS_SECRET")
+    if not os.environ.get("TOKEN_ENCRYPTION_KEY"):
+        problems.append("TOKEN_ENCRYPTION_KEY")
+    elif _fernet() is None:
+        problems.append("TOKEN_ENCRYPTION_KEY (invalid)")
+    return problems
+
+
+_config_logged = False
+
+
 def is_configured() -> bool:
-    """True when everything needed for calendar connections is in place."""
-    return bool(
-        _client_id() and _client_secret() and os.environ.get("PREFS_SECRET") and _fernet() is not None
-    )
+    """True when everything needed for calendar connections is in place. Logs ON/OFF once."""
+    global _config_logged
+    problems = config_problems()
+    if not _config_logged:
+        _config_logged = True
+        if problems:
+            logger.warning("Calendar connect is OFF. Missing or invalid: " + ", ".join(problems))
+        else:
+            logger.info("Calendar connect is ON")
+    return not problems
 
 
 # ── Signed links (connect / state / disconnect) ───────────────────────────────
@@ -463,3 +488,6 @@ def calendar_disconnect(token: str = ""):
         _revoke(refresh)
     delete_refresh_token(email)
     return _page("Calendar disconnected", "<p>Done. I no longer have any access to your calendar.</p>")
+
+
+is_configured()  # logs "Calendar connect is ON/OFF" once when the app starts
