@@ -75,6 +75,9 @@ meeting", "never mind, no need to meet", "we won't need the call").
 
 Use intent "update_preferences" when the email is telling the assistant about the user's
 scheduling preferences rather than requesting a specific meeting.
+Also use "update_preferences" when the email is just an answer to a question about the sender's
+timezone ("Eastern", "EST", "I'm in London", "Pacific time"). Set preferences.timezone to the matching
+IANA name (America/New_York, America/Chicago, America/Denver, America/Los_Angeles, Europe/London, ...).
 Use intent "view_preferences" when the user asks to see, check, or change their saved
 preferences without stating the new values (e.g. "show my preferences", "what are my settings?").
 
@@ -82,6 +85,8 @@ Examples:
 - "Please don't schedule me before 10am" → update_preferences
 - "I don't take meetings on Fridays" → update_preferences
 - "My timezone is Pacific time" → update_preferences
+- "Eastern" → update_preferences, preferences.timezone "America/New_York"
+- "I'm in London" → update_preferences, preferences.timezone "Europe/London"
 - "Show my preferences" → view_preferences
 - "Can I edit my scheduling settings?" → view_preferences
 - "Can we meet next week?" → schedule, urgency next_week, preferred_dates [] and preferred_times []

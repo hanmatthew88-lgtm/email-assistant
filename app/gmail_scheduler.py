@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from app.gmail_client import GmailClient
 from app.calendar_connect import get_busy_intervals, availability_footer
+from app.pending_requests import save_pending, pop_pending
 from app.ai_extractor import (
     extract_scheduling_intent,
     draft_confirmation_email,
@@ -30,6 +31,15 @@ DAY_NAMES = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
 MAX_LOOKAHEAD_DAYS = 60
 EVENT_LOOKUP_DAYS = 90
 SIGNOFF = "<p>Thanks,<br>Scheduling Assistant</p>"
+TZ_ASK_HTML = (
+    "<p>Hi,</p><p>Before I book this, which timezone are you in? "
+    "Just reply with something like \"Eastern\", \"Pacific\" or \"London\". "
+    "I'll remember it for next time and set up your meeting right away.</p>" + SIGNOFF
+)
+TZ_RETRY_NOTE = (
+    "<p>I didn't recognise that timezone. Could you tell me a city or a name like "
+    "\"Eastern\" or \"Europe/London\"?</p>"
+)
 
 
 async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule: bool = False):
@@ -57,13 +67,29 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
 
     # Handle preference updates
     if intent == "update_preferences":
-        new_prefs = extracted.get("preferences") or {}
-        if new_prefs:
+        new_prefs = dict(extracted.get("preferences") or {})
+        bad_timezone = bool(new_prefs.get("timezone")) and not _load_zone(new_prefs["timezone"])
+        if bad_timezone:
+            new_prefs.pop("timezone")
+        has_values = any(v is not None for v in new_prefs.values())
+
+        if has_values:
             update_preferences(sender, new_prefs)
             reply_html = await draft_preferences_confirmation(new_prefs)
+            if bad_timezone:
+                reply_html += TZ_RETRY_NOTE
+        elif bad_timezone:
+            reply_html = "<p>Hi,</p>" + TZ_RETRY_NOTE + SIGNOFF
         else:
             reply_html = "<p>Hi,</p><p>I didn't catch any specific preferences — could you be more specific? For example: \"Don't schedule me before 10am\" or \"No meetings on Fridays\".</p>" + SIGNOFF
         await send(reply_html)
+
+        # They just told us their timezone: pick up the request that was waiting for it
+        if has_values and new_prefs.get("timezone"):
+            pending = pop_pending(sender)
+            if pending:
+                logger.info(f"Timezone saved for {sender} — resuming their waiting request")
+                await handle_gmail_scheduling(client, pending)
         return
 
     # Handle "show my preferences" — reply with a secure, expiring link
@@ -83,9 +109,16 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         return
 
     # Step 2: Work out which timezone to schedule in
-    tz_name, tz, req_tz = await loop.run_in_executor(
-        None, lambda: _resolve_timezones(client, extracted, user_prefs, sender)
+    tz_name, tz, req_tz, tz_known = await loop.run_in_executor(
+        None, lambda: _resolve_timezones_ex(client, extracted, user_prefs, sender)
     )
+
+    # Never guess: if we don't know their timezone, ask, and hold the request until they answer
+    if intent in ("schedule", "reschedule") and not tz_known:
+        logger.info(f"Timezone unknown for {sender} — asking before booking")
+        save_pending(sender, parsed)
+        await send(TZ_ASK_HTML)
+        return
 
     # Reschedule / cancel act on an existing event
     if intent in ("reschedule", "cancel"):
@@ -381,14 +414,20 @@ def _local_tz_name(client: GmailClient, user_prefs: dict, sender: str):
 
 
 def _resolve_timezones(client: GmailClient, extracted: dict, user_prefs: dict, sender: str):
+    """Returns (tz_name, tz, req_tz). See _resolve_timezones_ex."""
+    return _resolve_timezones_ex(client, extracted, user_prefs, sender)[:3]
+
+
+def _resolve_timezones_ex(client: GmailClient, extracted: dict, user_prefs: dict, sender: str):
     """
-    Returns (tz_name, tz, req_tz).
+    Returns (tz_name, tz, req_tz, known).
 
     tz     — the user's own timezone, used for working hours and the confirmation.
              Order: saved preference, the sender's Google Calendar timezone,
              the timezone named in the email, then UTC.
     req_tz — the timezone the sender's requested times are in (the one named in
              the email, otherwise the same as tz).
+    known  — False when nothing told us the timezone and UTC is only a placeholder.
     """
     email_tz_name = extracted.get("timezone")
     email_tz = _load_zone(email_tz_name)
@@ -408,10 +447,11 @@ def _resolve_timezones(client: GmailClient, extracted: dict, user_prefs: dict, s
     if not tz and email_tz:
         tz, name = email_tz, email_tz_name
 
+    known = True
     if not tz:
-        tz, name = ZoneInfo("UTC"), "UTC"
+        tz, name, known = ZoneInfo("UTC"), "UTC", False
 
-    return name, tz, (email_tz or tz)
+    return name, tz, (email_tz or tz), known
 
 
 def _parse_hhmm(value, default=None):
