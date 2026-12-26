@@ -52,22 +52,26 @@ def _fresh(entry: dict) -> bool:
     return time.time() - entry.get("saved_at", 0) < PENDING_TTL_SECONDS
 
 
-def save_pending(email: str, parsed: dict):
-    """Keep this sender's request until they tell us their timezone (replaces an older one)."""
+def save_pending(email: str, parsed: dict, kind: str = "timezone"):
+    """Keep this sender's request until they answer our question (replaces an older one).
+    `kind` is what we asked: "timezone" or "holiday"."""
     parsed = dict(parsed)
     if isinstance(parsed.get("body"), str):
         parsed["body"] = parsed["body"][:MAX_BODY_CHARS]
     with _lock:
         data = {k: v for k, v in _load().items() if _fresh(v)}
-        data[email.lower()] = {"saved_at": time.time(), "parsed": parsed}
+        data[email.lower()] = {"saved_at": time.time(), "parsed": parsed, "kind": kind}
         _save(data)
 
 
-def pop_pending(email: str):
-    """Return and delete this sender's waiting request (None if there isn't a fresh one)."""
+def pop_pending(email: str, kind: str = "timezone"):
+    """Return and delete this sender's waiting request of this kind (None if there isn't a fresh one)."""
     with _lock:
         data = _load()
-        entry = data.pop(email.lower(), None)
+        entry = data.get(email.lower())
+        if entry is not None and entry.get("kind", "timezone") != kind:
+            return None
+        data.pop(email.lower(), None)
         if entry is not None:
             _save({k: v for k, v in data.items() if _fresh(v)})
     if entry and _fresh(entry):

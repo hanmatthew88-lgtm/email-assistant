@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from app.gmail_client import GmailClient
 from app.calendar_connect import get_busy_intervals, availability_footer
 from app.pending_requests import save_pending, pop_pending
+from app.us_holidays import holiday_on
 from app.ai_extractor import (
     extract_scheduling_intent,
     draft_confirmation_email,
@@ -35,6 +36,9 @@ TZ_ASK_HTML = (
     "<p>Hi,</p><p>Before I book this, which timezone are you in? "
     "Just reply with something like \"Eastern\", \"Pacific\" or \"London\". "
     "I'll remember it for next time and set up your meeting right away.</p>" + SIGNOFF
+)
+HOLIDAY_DECLINED_HTML = (
+    "<p>Hi,</p><p>No problem, I won't book that one. What other day works for you?</p>" + SIGNOFF
 )
 TZ_RETRY_NOTE = (
     "<p>I didn't recognise that timezone. Could you tell me a city or a name like "
@@ -104,6 +108,19 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         )
         return
 
+    # A yes/no answer to "that's a holiday, still want to meet?"
+    if intent in ("confirm", "decline"):
+        pending = pop_pending(sender, kind="holiday")
+        if not pending:
+            logger.info(f"{intent} from {sender} but nothing is waiting — skipping")
+            return
+        if intent == "decline":
+            await send(HOLIDAY_DECLINED_HTML)
+            return
+        logger.info(f"Holiday confirmed by {sender} — resuming their waiting request")
+        await handle_gmail_scheduling(client, dict(pending, holiday_confirmed=True))
+        return
+
     if intent == "none":
         logger.info("No scheduling intent — skipping")
         return
@@ -119,6 +136,22 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         save_pending(sender, parsed)
         await send(TZ_ASK_HTML)
         return
+
+    # Requested day is a holiday: check they really mean it before booking
+    if intent in ("schedule", "reschedule") and not parsed.get("holiday_confirmed"):
+        tz_key = getattr(tz, "key", None)
+        asked = _parse_dates(extracted.get("preferred_dates"), datetime.now(tz).date())
+        hits = [(d, holiday_on(d, tz_key)) for d in asked]
+        hits = [(d, n) for d, n in hits if n]
+        if hits:
+            logger.info(f"Requested date is a holiday for {sender}: {hits} — asking first")
+            save_pending(sender, parsed, kind="holiday")
+            days = " and ".join(f"{d.strftime('%A, %B %-d')} is {n}" for d, n in hits)
+            await send(
+                f"<p>Hi,</p><p>Just checking: {days}. Do you still want to meet then? "
+                "Reply \"yes\" and I'll book it, or tell me another day that works better.</p>" + SIGNOFF
+            )
+            return
 
     # Reschedule / cancel act on an existing event
     if intent in ("reschedule", "cancel"):
@@ -145,7 +178,7 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
         lambda: _find_free_slot(
             client, attendees, tz, req_tz, user_prefs,
             req_dates, req_times, duration, earliest, window_end,
-            diagnostics=diag,
+            diagnostics=diag, allow_holidays=bool(parsed.get("holiday_confirmed")),
         )
     )
 
@@ -258,7 +291,7 @@ async def _handle_existing_meeting(client, parsed, extracted, intent, sender, us
             client, attendees, tz, req_tz, user_prefs,
             req_dates, req_times, duration, earliest, window_end,
             ignore_interval=(old_start, old_end), skip_start=old_start,
-            diagnostics=diag,
+            diagnostics=diag, allow_holidays=bool(parsed.get("holiday_confirmed")),
         )
     )
 
@@ -541,7 +574,8 @@ def _subtract(busy: tuple, ignore: tuple) -> list:
 def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dict,
                     req_dates: list, req_times: list, duration_minutes: int,
                     earliest: datetime, window_end: datetime,
-                    ignore_interval=None, skip_start=None, diagnostics=None):
+                    ignore_interval=None, skip_start=None, diagnostics=None,
+                    allow_holidays=False):
     """
     Returns (start, end, matched_request) or None.
 
@@ -625,6 +659,8 @@ def _find_free_slot(client: GmailClient, attendees: list, tz, req_tz, prefs: dic
         if start.time() < work_start or end.time() > work_end:
             continue
         if start.weekday() >= 5 or DAY_NAMES[start.weekday()] in no_days:
+            continue
+        if not allow_holidays and holiday_on(start.date(), getattr(tz, "key", None)):
             continue
         if any(start < b_end and end > b_start for b_start, b_end in busy_intervals):
             continue
