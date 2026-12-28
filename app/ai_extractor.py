@@ -34,7 +34,7 @@ Email body: {body}
 
 Return a JSON object with these fields:
 {{
-  "intent": "schedule" | "reschedule" | "cancel" | "update_preferences" | "view_preferences" | "confirm" | "decline" | "none",
+  "intent": "schedule" | "reschedule" | "cancel" | "update_preferences" | "view_preferences" | "connect_calendar" | "confirm" | "decline" | "none",
   "duration_minutes": number or null,
   "preferred_dates": ["YYYY-MM-DD"] or [],
   "preferred_times": ["HH:MM"] or [],
@@ -81,7 +81,9 @@ IANA name (America/New_York, America/Chicago, America/Denver, America/Los_Angele
 Use intent "confirm" when the email is only a short yes to a question the assistant asked ("yes",
 "yes please book it", "that's fine, keep that day") and "decline" when it is only a short no ("no",
 "let's not"). If the email also asks for a different day or time, use "schedule" instead.
-Use intent "view_preferences" when the user asks to see, check, or change their saved
+Use intent "connect_calendar" when the sender asks for a link or help to connect, link, add or
+disconnect their Google Calendar, even if the email mentions "permissions" or "access".
+Use intent "view_preferences" ONLY when the user asks to see, check, or change their saved
 preferences without stating the new values (e.g. "show my preferences", "what are my settings?").
 
 Examples:
@@ -92,6 +94,8 @@ Examples:
 - "I'm in London" → update_preferences, preferences.timezone "Europe/London"
 - "Yes, book it" → confirm
 - "No thanks" → decline
+- "Can I have the link to connect my Google Calendar?" → connect_calendar
+- "How do I give you access to my calendar?" → connect_calendar
 - "Show my preferences" → view_preferences
 - "Can I edit my scheduling settings?" → view_preferences
 - "Can we meet next week?" → schedule, urgency next_week, preferred_dates [] and preferred_times []

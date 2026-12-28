@@ -16,7 +16,7 @@ from datetime import datetime, date, time, timedelta, timezone as dt_timezone
 from zoneinfo import ZoneInfo
 
 from app.gmail_client import GmailClient
-from app.calendar_connect import get_busy_intervals, availability_footer
+from app.calendar_connect import get_busy_intervals, availability_footer, connect_reply_html
 from app.pending_requests import save_pending, pop_pending
 from app.us_holidays import holiday_on
 from app.ai_extractor import (
@@ -106,6 +106,11 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
             "<p>You can view and update your scheduling preferences here (link valid for 24 hours):</p>"
             f"<p><a href='{link}'>{link}</a></p>" + SIGNOFF
         )
+        return
+
+    # "Send me the link to connect my calendar"
+    if intent == "connect_calendar":
+        await send(connect_reply_html(sender))
         return
 
     # A yes/no answer to "that's a holiday, still want to meet?"
