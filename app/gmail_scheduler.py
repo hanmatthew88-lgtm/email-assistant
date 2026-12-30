@@ -32,6 +32,17 @@ DAY_NAMES = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
 MAX_LOOKAHEAD_DAYS = 60
 EVENT_LOOKUP_DAYS = 90
 SIGNOFF = "<p>Thanks,<br>Scheduling Assistant</p>"
+
+
+def _privacy_footer() -> str:
+    base_url = os.environ.get("WEBHOOK_PUBLIC_URL", "https://assistant-ri2a.onrender.com").rstrip("/")
+    return (
+        "<p style='font-size:12px;color:#888;margin-top:24px'>"
+        "I only read emails you send or CC me on. "
+        f"<a href='{base_url}/privacy' style='color:#888'>Privacy policy</a></p>"
+    )
+
+
 TZ_ASK_HTML = (
     "<p>Hi,</p><p>Before I book this, which timezone are you in? "
     "Just reply with something like \"Eastern\", \"Pacific\" or \"London\". "
@@ -53,7 +64,9 @@ async def handle_gmail_scheduling(client: GmailClient, parsed: dict, reschedule:
     async def send(html: str):
         await loop.run_in_executor(
             None,
-            lambda: client.send_reply(parsed["thread_id"], parsed["from"], parsed["subject"], html)
+            lambda: client.send_reply(
+                parsed["thread_id"], parsed["from"], parsed["subject"], html + _privacy_footer()
+            )
         )
 
     # Load this user's preferences
