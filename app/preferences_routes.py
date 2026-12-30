@@ -276,6 +276,9 @@ async def privacy_policy():
 <body style="font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 16px;">
 <h1>Privacy Policy</h1>
 <p>This scheduling assistant only reads emails that it is sent or CC'd on. It does not access any other email in a user's inbox.</p>
-<p>It uses calendar availability only to schedule meetings and stores scheduling preferences, such as working hours and blocked days, solely to apply them to future scheduling.</p>
-<p>We do not sell or share this data with third parties.</p>
+<p>It uses calendar availability only to schedule meetings and stores scheduling preferences, such as working hours, blocked days and time zone, solely to apply them to future scheduling.</p>
+<p><strong>Google Calendar (optional).</strong> If you choose to connect your calendar, we ask Google for one narrow permission: to see when you are free or busy. We cannot see event titles, descriptions, attendees or locations. We use this only to avoid booking over your existing commitments. Your connection is stored encrypted, and you can disconnect at any time using the link in our emails, which removes our access and deletes the stored connection. You can also remove our access at myaccount.google.com/permissions.</p>
+<p>If we need to ask you a question before booking, such as your time zone, we keep your original request for up to 7 days so we can finish it when you reply. It is deleted as soon as it is used.</p>
+<p>We do not sell or share this data with third parties, and we do not use it for advertising.</p>
+<p>The use of information received from Google APIs adheres to the Google API Services User Data Policy, including the Limited Use requirements.</p>
 </body></html>""")
